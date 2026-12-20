@@ -1,0 +1,82 @@
+name: Auto Release APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '*.apk'
+      - 'CHANGELOG.md'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global advice.detachedHead false
+          git clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Publish or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          APK_FILE=$(ls -1 *.apk 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$APK_FILE" ]; then
+            echo "No .apk file found in repository root."
+            exit 1
+          fi
+
+          TAG=$(echo "$APK_FILE" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+          if [ -z "$TAG" ]; then
+            echo "Could not extract version tag (e.g. v1.15.0) from $APK_FILE"
+            exit 1
+          fi
+          VER="${TAG#v}"
+
+          echo "Detected APK: $APK_FILE (tag: $TAG)"
+
+          python3 - "$VER" "$APK_FILE" << 'PY' > /tmp/release_notes.md
+          import hashlib, pathlib, re, sys
+
+          ver, apk_path = sys.argv[1], sys.argv[2]
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^##\s+\[?v?{re.escape(ver)}\]?.*?(?=^##\s+|\Z)"
+              m = re.search(pattern, text)
+              if m:
+                  notes = m.group(0).strip()
+
+          if not notes:
+              notes = f"Release `v{ver}` (`{apk_path}`)."
+
+          h = hashlib.sha256(pathlib.Path(apk_path).read_bytes()).hexdigest()
+          print(notes)
+          print()
+          print("### Verification")
+          print(f"- **File:** `{apk_path}`")
+          print(f"- **SHA-256:** `{h}`")
+          PY
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — updating asset and notes..."
+            gh release upload "$TAG" "$APK_FILE" --clobber
+            gh release edit "$TAG" --title "Leica LUX ${TAG}" --notes-file /tmp/release_notes.md
+          else
+            echo "Creating new release $TAG..."
+            gh release create "$TAG" "$APK_FILE" \
+              --title "Leica LUX ${TAG}" \
+              --notes-file /tmp/release_notes.md \
+              --latest
+          fi
